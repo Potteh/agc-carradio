@@ -74,3 +74,5 @@ Config.Integrations = {
 }
 
 Config.Debug = false
+
+Config.Framework = Config.Framework or 'auto' -- auto | qb | qbox | esx

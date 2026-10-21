@@ -2,7 +2,7 @@ fx_version 'cerulean'
 game 'gta5'
 
 author 'ACG'
-description 'QBCore vehicle radio foundation'
+description 'QBCore, Qbox and ESX vehicle radio'
 version '0.5.0'
 
 ui_page 'html/index.html'
@@ -18,4 +18,4 @@ files {
     'html/js/app.js'
 }
 
-dependency 'qb-core'
+

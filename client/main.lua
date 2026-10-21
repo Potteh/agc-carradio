@@ -1,4 +1,30 @@
-local QBCore = exports['qb-core']:GetCoreObject()
+local Framework = Config.Framework or 'auto'
+if Framework == 'auto' then
+    if GetResourceState('qbx_core') == 'started' then Framework = 'qbox'
+    elseif GetResourceState('qb-core') == 'started' then Framework = 'qb'
+    elseif GetResourceState('es_extended') == 'started' then Framework = 'esx'
+    else Framework = 'standalone' end
+end
+
+local function Notify(message, kind)
+    if Framework == 'qb' then
+        local ok, core = pcall(function() return exports['qb-core']:GetCoreObject() end)
+        if ok and core then core.Functions.Notify(message, kind); return end
+    elseif Framework == 'qbox' then
+        if GetResourceState('ox_lib') == 'started' then
+            exports.ox_lib:notify({description = message, type = kind == 'error' and 'error' or 'success'})
+            return
+        end
+    elseif Framework == 'esx' then
+        local ok, esx = pcall(function() return exports['es_extended']:getSharedObject() end)
+        if ok and esx then esx.ShowNotification(message); return end
+    end
+    TriggerEvent('chat:addMessage', {args = {'Car Radio', message}})
+end
+
+local function GetPlate(vehicle)
+    return (GetVehicleNumberPlateText(vehicle) or ''):gsub('^%s+', ''):gsub('%s+$', '')
+end
 
 local STREAMER_MODE_KVP = 'acg_radio_streamer_mode'
 
@@ -540,9 +566,9 @@ local function SetStreamerMode(enabled, showNotification)
 
     if showNotification then
         if streamerMode then
-            QBCore.Functions.Notify('Streamer Mode Enabled - Vehicle music muted.', 'success')
+            Notify('Streamer Mode Enabled - Vehicle music muted.', 'success')
         else
-            QBCore.Functions.Notify('Streamer Mode Disabled - Vehicle music restored.', 'success')
+            Notify('Streamer Mode Disabled - Vehicle music restored.', 'success')
         end
     end
 
@@ -622,13 +648,13 @@ local function OpenRadio()
     local vehicle = GetCurrentVehicle()
 
     if vehicle == 0 then
-        QBCore.Functions.Notify('You must be inside a vehicle to use the radio.', 'error')
+        Notify('You must be inside a vehicle to use the radio.', 'error')
         return
     end
 
     local networkId = GetVehicleNetworkId(vehicle)
     if networkId == 0 then
-        QBCore.Functions.Notify('Unable to identify this vehicle.', 'error')
+        Notify('Unable to identify this vehicle.', 'error')
         return
     end
 
@@ -640,7 +666,7 @@ local function OpenRadio()
         action = 'openRadio',
         vehicle = {
             networkId = networkId,
-            plate = QBCore.Functions.GetPlate(vehicle),
+            plate = GetPlate(vehicle),
             isDriver = lastDriverState
         },
         settings = GetNuiSettings()
@@ -653,20 +679,20 @@ local function SendControlRequest(serverEvent, data, callback)
     local vehicle = GetCurrentVehicle()
     if vehicle == 0 then
         CloseRadio()
-        QBCore.Functions.Notify('You must be inside a vehicle to use the radio.', 'error')
+        Notify('You must be inside a vehicle to use the radio.', 'error')
         callback({ ok = false, error = 'not_in_vehicle' })
         return
     end
 
     if Config.DriverOnly and not IsPlayerDriver(vehicle) then
-        QBCore.Functions.Notify('Only the driver can control the vehicle radio.', 'error')
+        Notify('Only the driver can control the vehicle radio.', 'error')
         callback({ ok = false, error = 'driver_only' })
         return
     end
 
     local networkId = GetVehicleNetworkId(vehicle)
     if networkId == 0 then
-        QBCore.Functions.Notify('Unable to identify this vehicle.', 'error')
+        Notify('Unable to identify this vehicle.', 'error')
         callback({ ok = false, error = 'invalid_vehicle' })
         return
     end
@@ -719,7 +745,7 @@ end)
 
 RegisterNUICallback('playYoutube', function(data, callback)
     if type(data) ~= 'table' or not IsValidVideoId(data.videoId) then
-        QBCore.Functions.Notify('Enter a valid YouTube URL.', 'error')
+        Notify('Enter a valid YouTube URL.', 'error')
         callback({ ok = false, error = 'invalid_video' })
         return
     end
@@ -752,7 +778,7 @@ RegisterNUICallback('playStream', function(data, callback)
 
     local streamUrl = type(data) == 'table' and data.streamUrl or nil
     if not IsValidStreamUrl(streamUrl) then
-        QBCore.Functions.Notify('Enter a valid HTTP or HTTPS direct stream URL.', 'error')
+        Notify('Enter a valid HTTP or HTTPS direct stream URL.', 'error')
         callback({ ok = false, error = 'invalid_stream_url' })
         return
     end
@@ -864,7 +890,7 @@ RegisterNUICallback('youtubeError', function(data, callback)
         [153] = 'YouTube rejected the embedded player client.'
     }
 
-    QBCore.Functions.Notify(messages[code] or 'YouTube playback failed.', 'error')
+    Notify(messages[code] or 'YouTube playback failed.', 'error')
     if not (type(data) == 'table' and data.recoverable == true) then
         StopFailedSource(videoId)
     end
@@ -915,7 +941,7 @@ end)
 RegisterNUICallback('streamError', function(data, callback)
     local message = 'Unable to play this radio stream.'
     if isRadioOpen then
-        QBCore.Functions.Notify(message, 'error')
+        Notify(message, 'error')
     end
     if Config.Debug then
         DebugPrint(('stream playback error code=%s'):format(
@@ -1002,7 +1028,7 @@ end)
 
 RegisterNetEvent('acg_radio:client:error', function(message)
     local safeMessage = type(message) == 'string' and message or 'Radio request failed.'
-    QBCore.Functions.Notify(safeMessage, 'error')
+    Notify(safeMessage, 'error')
     SendNUIMessage({
         action = 'radioError',
         message = safeMessage
@@ -1049,9 +1075,14 @@ CreateThread(function()
     end
 end)
 
-RegisterNetEvent('QBCore:Client:OnPlayerLoaded', function()
+local function RefreshRadios()
     TriggerServerEvent('acg_radio:server:requestActiveRadios')
-end)
+end
+RegisterNetEvent('QBCore:Client:OnPlayerLoaded', RefreshRadios)
+RegisterNetEvent('QBCore:Client:OnPlayerUnload', function() ActiveRadios = {} end)
+RegisterNetEvent('esx:playerLoaded', RefreshRadios)
+RegisterNetEvent('esx:onPlayerLogout', function() ActiveRadios = {} end)
+
 
 AddEventHandler('onClientResourceStart', function(resourceName)
     if resourceName ~= GetCurrentResourceName() then

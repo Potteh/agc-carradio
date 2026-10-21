@@ -1,4 +1,23 @@
-local QBCore = exports['qb-core']:GetCoreObject()
+local Framework = Config.Framework or 'auto'
+if Framework == 'auto' then
+    if GetResourceState('qbx_core') == 'started' then Framework = 'qbox'
+    elseif GetResourceState('qb-core') == 'started' then Framework = 'qb'
+    elseif GetResourceState('es_extended') == 'started' then Framework = 'esx'
+    else Framework = 'standalone' end
+end
+local function HasPlayer(src)
+    if Framework == 'qb' then
+        local ok, core = pcall(function() return exports['qb-core']:GetCoreObject() end)
+        return ok and core and core.Functions.GetPlayer(src) ~= nil
+    elseif Framework == 'qbox' then
+        local ok, player = pcall(function() return exports.qbx_core:GetPlayer(src) end)
+        return ok and player ~= nil
+    elseif Framework == 'esx' then
+        local ok, esx = pcall(function() return exports['es_extended']:getSharedObject() end)
+        return ok and esx and esx.GetPlayerFromId(src) ~= nil
+    end
+    return GetPlayerName(src) ~= nil
+end
 
 local VehicleRadios = {}
 local RequestTimes = {}
@@ -254,7 +273,7 @@ local function ValidateOccupiedVehicle(playerSource, requestedNetworkId, require
         return nil, nil, 'Invalid player source.'
     end
 
-    if not QBCore.Functions.GetPlayer(playerSource) then
+    if not HasPlayer(playerSource) then
         return nil, nil, 'Player data is unavailable.'
     end
 
@@ -1068,7 +1087,7 @@ RegisterNetEvent('acg_radio:server:requestActiveRadios', function()
     if type(playerSource) ~= 'number'
         or playerSource <= 0
         or not GetPlayerName(playerSource)
-        or not QBCore.Functions.GetPlayer(playerSource) then
+        or not HasPlayer(playerSource) then
         return
     end
 
