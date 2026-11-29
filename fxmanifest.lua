@@ -18,4 +18,7 @@ files {
     'html/js/app.js'
 }
 
-
+-- Customer-editable settings remain readable after Cfx Asset Escrow.
+escrow_ignore {
+    'config.lua'
+}
