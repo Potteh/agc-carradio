@@ -67,8 +67,9 @@ Config.Sync = {
 }
 
 Config.Integrations = {
+    -- Optional AGC admin integration; not required for the radio.
     AdminMenu = {
-        Enabled = true,
+        Enabled = false,
         ResourceName = 'fivem_admin'
     }
 }
