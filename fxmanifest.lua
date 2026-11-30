@@ -1,9 +1,9 @@
 fx_version 'cerulean'
 game 'gta5'
 
-author 'ACG'
+author 'AGC Development'
 description 'QBCore, Qbox and ESX vehicle radio'
-version '0.5.0'
+version '1.0.0-rc.1'
 
 ui_page 'html/index.html'
 
