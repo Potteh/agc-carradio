@@ -34,7 +34,6 @@ local currentVehicleNetworkId = 0
 local currentRadioVideoId = nil
 local lastDriverState = nil
 local ActiveRadios = {}
-local unresolvedSince = {}
 local selectedSourceNetworkId = 0
 local selectedSourceDistance = nil
 local selectedSourceInside = false
@@ -203,7 +202,6 @@ local function StoreRadioState(state)
     local networkId = state.vehicleNetworkId
     if not IsActiveRadioState(state) then
         ActiveRadios[networkId] = nil
-        unresolvedSince[networkId] = nil
         return false
     end
 
@@ -251,7 +249,7 @@ end
 local function GetVehicleAcousticMultiplier(state, isInside)
     local cfg = Config.VehicleAudio or {}
     local vehicle = ResolveVehicle(state.vehicleNetworkId)
-    if vehicle == 0 then return 1.0 end
+    if vehicle == 0 then return 0.0 end
 
     local engineRunning = GetIsVehicleEngineRunning(vehicle)
     if isInside then
@@ -290,6 +288,8 @@ local function GetVehicleAcousticMultiplier(state, isInside)
 end
 
 local function CalculateEffectiveVolume(state, distance, isInside)
+    local maxDistance = math.max(tonumber(Config.Audio.MaxDistance) or 35.0, 0.1)
+    if not distance or distance < 0 or distance >= maxDistance then return 0 end
     local baseVolume = Clamp(tonumber(state.volume) or 0.0, 0.0, Config.MaxVolume)
     local volume
 
@@ -336,10 +336,7 @@ local function SendSelectedState(state, localVolume)
 end
 
 local function SendLocalVolume(networkId, state, localVolume, distance)
-    if math.abs(localVolume - lastEffectiveVolume) < 1 then
-        return
-    end
-
+    -- Always renew the NUI audibility lease, even when the volume is unchanged.
     lastEffectiveVolume = localVolume
     SendNUIMessage({
         action = 'setLocalVolume',
@@ -371,14 +368,16 @@ local function GetRadioCandidate(networkId, state, playerCoords, occupiedVehicle
         vehicle = ResolveVehicle(networkId)
     end
 
-    if vehicle == 0 then
-        if not unresolvedSince[networkId] then
-            unresolvedSince[networkId] = GetGameTimer()
-        end
+    if vehicle == 0 then return nil end
+
+    -- Different interiors must not share exterior radio sound. This is a
+    -- coarse interior boundary, not full wall/door acoustic simulation.
+    if Config.Audio.BlockAcrossInteriors ~= false
+        and vehicle ~= occupiedVehicle
+        and GetInteriorFromEntity(PlayerPedId()) ~= GetInteriorFromEntity(vehicle) then
         return nil
     end
 
-    unresolvedSince[networkId] = nil
     local distance = #(playerCoords - GetEntityCoords(vehicle))
     return {
         networkId = networkId,
@@ -447,6 +446,7 @@ local function UpdateProximitySelection()
     local ped = PlayerPedId()
     if ped == 0 or not DoesEntityExist(ped) then
         ChangeSelectedSource(0, nil, false)
+        SendNUIMessage({ action = 'setLocalVolume', vehicleNetworkId = 0, volume = 0 })
         return
     end
 
@@ -458,15 +458,18 @@ local function UpdateProximitySelection()
     local targetInside = false
 
     if occupiedNetworkId ~= 0 and ActiveRadios[occupiedNetworkId] then
-        targetNetworkId = occupiedNetworkId
-        targetDistance = 0.0
-        targetInside = true
+        local candidate = GetRadioCandidate(occupiedNetworkId, ActiveRadios[occupiedNetworkId], playerCoords, occupiedVehicle)
+        if candidate and candidate.distance < math.max(tonumber(Config.Audio.MaxDistance) or 35.0, 0.1) then
+            targetNetworkId = occupiedNetworkId
+            targetDistance = candidate.distance
+            targetInside = true
+        end
     elseif occupiedVehicle ~= 0 and not Config.Audio.HearOutsideWhileInSilentVehicle then
         targetNetworkId = 0
     else
         local nearestCandidate = nil
         local currentCandidate = nil
-        local maxDistance = tonumber(Config.Audio.MaxDistance) or 35.0
+        local maxDistance = math.max(tonumber(Config.Audio.MaxDistance) or 35.0, 0.1)
 
         for networkId, state in pairs(ActiveRadios) do
             local candidate = GetRadioCandidate(networkId, state, playerCoords, occupiedVehicle)
@@ -477,23 +480,6 @@ local function UpdateProximitySelection()
                 if networkId == selectedSourceNetworkId then
                     currentCandidate = candidate
                 end
-            end
-        end
-
-        if selectedSourceNetworkId ~= 0
-            and ActiveRadios[selectedSourceNetworkId]
-            and not currentCandidate
-            and unresolvedSince[selectedSourceNetworkId] then
-            local unresolvedFor = GetElapsedMilliseconds(
-                unresolvedSince[selectedSourceNetworkId],
-                GetGameTimer()
-            )
-            if unresolvedFor < (tonumber(Config.Audio.EntityResolveGrace) or 2000) then
-                local state = ActiveRadios[selectedSourceNetworkId]
-                selectedSourceDistance = maxDistance
-                selectedSourceInside = false
-                SendLocalVolume(selectedSourceNetworkId, state, 0, maxDistance)
-                return
             end
         end
 
@@ -523,6 +509,7 @@ local function UpdateProximitySelection()
     ChangeSelectedSource(targetNetworkId, targetDistance, targetInside)
 
     if targetNetworkId == 0 then
+        SendNUIMessage({ action = 'setLocalVolume', vehicleNetworkId = 0, volume = 0 })
         return
     end
 
@@ -545,24 +532,12 @@ local function SetStreamerMode(enabled, showNotification)
     streamerMode = enabled == true
     SetResourceKvp(STREAMER_MODE_KVP, streamerMode and '1' or '0')
 
-    local restoreVolume = nil
-    local state = ActiveRadios[selectedSourceNetworkId]
-    if not streamerMode and state then
-        restoreVolume = CalculateEffectiveVolume(
-            state,
-            selectedSourceDistance,
-            selectedSourceInside
-        )
-    end
-
+    -- Revalidate position before announcing streamer mode changes.
+    UpdateProximitySelection()
     SendNUIMessage({
         action = 'setStreamerMode',
-        enabled = streamerMode,
-        restoreVolume = restoreVolume
+        enabled = streamerMode
     })
-
-    lastEffectiveVolume = -1
-    UpdateProximitySelection()
 
     if showNotification then
         if streamerMode then
@@ -987,15 +962,10 @@ RegisterNetEvent('acg_radio:client:syncState', function(state)
     local networkId = state.vehicleNetworkId
     StoreRadioState(state)
 
-    if selectedSourceNetworkId == networkId then
-        if ActiveRadios[networkId] then
-            RefreshSelectedState()
-        else
-            ChangeSelectedSource(0, nil, false)
-            UpdateProximitySelection()
-        end
-    else
-        UpdateProximitySelection()
+    local previousSource = selectedSourceNetworkId
+    UpdateProximitySelection()
+    if previousSource == networkId and selectedSourceNetworkId == networkId then
+        RefreshSelectedState()
     end
 end)
 
@@ -1004,11 +974,15 @@ RegisterNetEvent('acg_radio:client:activeRadios', function(states)
         return
     end
 
+    local previousSource = selectedSourceNetworkId
     for _, state in ipairs(states) do
         StoreRadioState(state)
     end
 
     UpdateProximitySelection()
+    if previousSource ~= 0 and previousSource == selectedSourceNetworkId then
+        RefreshSelectedState()
+    end
 end)
 
 RegisterNetEvent('acg_radio:client:removeRadio', function(networkId)
@@ -1017,7 +991,6 @@ RegisterNetEvent('acg_radio:client:removeRadio', function(networkId)
     end
 
     ActiveRadios[networkId] = nil
-    unresolvedSince[networkId] = nil
 
     if selectedSourceNetworkId == networkId then
         DebugPrint(('selected source vehicle removed=%s'):format(networkId))
@@ -1070,7 +1043,7 @@ end)
 
 CreateThread(function()
     while true do
-        Wait(Config.Audio.UpdateInterval)
+        Wait(Clamp(tonumber(Config.Audio.UpdateInterval) or 100, 50, 250))
         UpdateProximitySelection()
     end
 end)
@@ -1079,9 +1052,9 @@ local function RefreshRadios()
     TriggerServerEvent('acg_radio:server:requestActiveRadios')
 end
 RegisterNetEvent('QBCore:Client:OnPlayerLoaded', RefreshRadios)
-RegisterNetEvent('QBCore:Client:OnPlayerUnload', function() ActiveRadios = {} end)
+RegisterNetEvent('QBCore:Client:OnPlayerUnload', function() ActiveRadios = {}; ChangeSelectedSource(0, nil, false) end)
 RegisterNetEvent('esx:playerLoaded', RefreshRadios)
-RegisterNetEvent('esx:onPlayerLogout', function() ActiveRadios = {} end)
+RegisterNetEvent('esx:onPlayerLogout', function() ActiveRadios = {}; ChangeSelectedSource(0, nil, false) end)
 
 
 AddEventHandler('onClientResourceStart', function(resourceName)
@@ -1094,7 +1067,6 @@ AddEventHandler('onClientResourceStart', function(resourceName)
     currentRadioVideoId = nil
     lastDriverState = nil
     ActiveRadios = {}
-    unresolvedSince = {}
     selectedSourceNetworkId = 0
     selectedSourceDistance = nil
     selectedSourceInside = false
@@ -1117,7 +1089,6 @@ AddEventHandler('onResourceStop', function(resourceName)
     currentRadioVideoId = nil
     lastDriverState = nil
     ActiveRadios = {}
-    unresolvedSince = {}
     selectedSourceNetworkId = 0
     selectedSourceDistance = nil
     selectedSourceInside = false

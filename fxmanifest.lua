@@ -3,7 +3,7 @@ game 'gta5'
 
 author 'AGC Development'
 description 'QBCore, Qbox and ESX vehicle radio'
-version '1.0.0-rc.1'
+version '1.0.0-rc.2'
 
 ui_page 'html/index.html'
 

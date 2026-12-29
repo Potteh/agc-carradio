@@ -35,6 +35,8 @@ const streamForm = document.getElementById('stream-form');
 const stationList = document.getElementById('station-list');
 const customStreamSection = document.getElementById('custom-stream-section');
 const streamPlayer = new Audio();
+streamPlayer.muted = true;
+streamPlayer.volume = 0;
 const entertainmentForm = document.getElementById('entertainment-form');
 const entertainmentInput = document.getElementById('entertainment-input');
 const entertainmentInputLabel = document.getElementById('entertainment-input-label');
@@ -76,6 +78,24 @@ let localEffectiveVolume = 0;
 let currentEffectiveVolume = 0;
 let targetEffectiveVolume = 0;
 let lastAppliedMediaVolume = -1;
+// Only fresh, local proximity updates may authorize radio audio.
+const PROXIMITY_LEASE_MS = 1000;
+let proximityVehicleId = 0;
+let proximityValidUntil = 0;
+let proximityVolume = 0;
+
+function hasProximityLease() {
+    return activeRadioState && proximityVehicleId !== 0
+        && activeRadioState.vehicleNetworkId === proximityVehicleId
+        && performance.now() < proximityValidUntil;
+}
+
+function renewProximityLease(vehicleId, volume) {
+    proximityVehicleId = Number(vehicleId) || 0;
+    proximityVolume = clamp(Number(volume) || 0, 0, 100);
+    proximityValidUntil = proximityVehicleId ? performance.now() + PROXIMITY_LEASE_MS : 0;
+}
+
 let streamerMode = false;
 let entertainmentService = 'youtube';
 let entertainmentActive = false;
@@ -563,8 +583,12 @@ function initializeMetadataPlayer() {
         width: '200', height: '200',
         playerVars: { autoplay: 0, controls: 0, disablekb: 1, playsinline: 1 },
         events: {
-            onReady: () => { metadataPlayerReady = true; },
-            onStateChange: () => {
+            onReady: () => { metadataPlayerReady = true; metadataPlayer.mute(); metadataPlayer.setVolume(0); },
+            onStateChange: (event) => {
+                if (metadataPlayerReady) {
+                    metadataPlayer.mute();
+                    if (event.data === window.YT.PlayerState.PLAYING) metadataPlayer.pauseVideo();
+                }
                 if (!metadataRequest || !metadataPlayerReady) return;
                 const data = metadataPlayer.getVideoData ? metadataPlayer.getVideoData() : {};
                 if (data && data.video_id === metadataRequest.videoId && (data.title || data.author)) {
@@ -589,7 +613,7 @@ function resolveYouTubeMetadata(videoId) {
             if (metadataRequest && metadataRequest.videoId === videoId) { metadataRequest = null; resolve({ videoId }); }
         }, 4500);
         metadataRequest = { videoId, resolve: (data) => { clearTimeout(timer); resolve(data); } };
-        try { metadataPlayer.cueVideoById(videoId); } catch (_) { clearTimeout(timer); metadataRequest = null; resolve({ videoId }); }
+        try { metadataPlayer.mute(); metadataPlayer.cueVideoById(videoId); } catch (_) { clearTimeout(timer); metadataRequest = null; resolve({ videoId }); }
     });
 }
 
@@ -672,14 +696,7 @@ function setStreamerMode(enabled, restoreVolume = null) {
     streamerMode = enabled === true;
     streamerModeIndicator.hidden = !streamerMode;
 
-    if (!streamerMode && Number.isFinite(Number(restoreVolume))) {
-        localEffectiveVolume = clamp(Number(restoreVolume), 0, 100);
-        if (activeRadioState) {
-            activeRadioState.localVolume = localEffectiveVolume;
-        }
-    }
-
-    setMediaVolume(localEffectiveVolume);
+    setMediaVolume(hasProximityLease() ? proximityVolume : 0);
     applySmoothedMediaVolume(true);
 
     if (entertainmentActive && entertainmentTarget) {
@@ -913,7 +930,7 @@ function switchMediaSource(nextSource) {
     }
 
     debugStream(`Switching media source ${activeMediaSource} -> ${nextSource}`);
-    if (activeMediaSource === 'youtube') {
+    if (activeMediaSource === 'youtube' || (nextSource !== 'youtube' && provisionalVideoId)) {
         stopYouTube();
     } else if (activeMediaSource === 'stream') {
         stopStream();
@@ -1048,6 +1065,9 @@ window.onYouTubeIframeAPIReady = () => {
 
 function handleYouTubeReady() {
     youtubePlayerReady = true;
+    youtubePlayer.mute();
+    youtubePlayer.setVolume(0);
+    lastAppliedMediaVolume = -1;
     youtubeApiRequested = false;
     youtubeApiAttempts = 0;
     if (youtubeRetryTimer) {
@@ -1090,6 +1110,15 @@ function handleYouTubeStateChange(event) {
     const eventVideoId = eventData && eventData.video_id;
 
     if (window.YT && event.data === window.YT.PlayerState.PLAYING) {
+        if (!hasProximityLease() || activeMediaSource !== 'youtube'
+            || !activeRadioState.playing || (eventVideoId && eventVideoId !== activeRadioState.videoId)) {
+            youtubePlayer.mute();
+            youtubePlayer.setVolume(0);
+            if (!provisionalVideoId) youtubePlayer.pauseVideo();
+            lastAppliedMediaVolume = -1;
+            return;
+        }
+        applySmoothedMediaVolume(true);
         autoplayBlocked = false;
     }
 
@@ -1166,6 +1195,7 @@ function handleYouTubeError(event) {
 }
 
 function handleYouTubeAutoplayBlocked() {
+    if (!hasProximityLease() || activeMediaSource !== 'youtube') return;
     autoplayBlocked = true;
     setPlaying(false);
     playPauseButton.disabled = false;
@@ -1177,7 +1207,8 @@ function handleYouTubeAutoplayBlocked() {
     });
 }
 
-function playYouTube(videoId, position = 0, volume = 100) {
+function playYouTube(videoId, position = 0, volume = 0) {
+    if (!hasProximityLease()) return false;
     switchMediaSource('youtube');
     initializeYouTubePlayer();
     if (!youtubePlayerReady) {
@@ -1192,7 +1223,7 @@ function playYouTube(videoId, position = 0, volume = 100) {
         videoId,
         startSeconds: Math.max(0, Number(position) || 0)
     });
-    youtubePlayer.unMute();
+    applySmoothedMediaVolume(true);
     youtubePlayer.playVideo();
     debugYouTubeSnapshot('Playback requested', position);
     return true;
@@ -1204,10 +1235,10 @@ function pauseYouTube() {
     }
 }
 
-function resumeYouTube(volume = 100) {
-    if (youtubePlayerReady && youtubePlayer) {
-        youtubePlayer.unMute();
+function resumeYouTube(volume = 0) {
+    if (hasProximityLease() && activeMediaSource === 'youtube' && activeRadioState.playing && youtubePlayerReady && youtubePlayer) {
         setMediaVolume(volume);
+        applySmoothedMediaVolume(true);
         youtubePlayer.playVideo();
         debugYouTubeSnapshot('Resume requested');
     }
@@ -1229,6 +1260,8 @@ function stopYouTube() {
     currentTitle = '';
     autoplayBlocked = false;
     if (youtubePlayerReady && youtubePlayer) {
+        youtubePlayer.mute();
+        youtubePlayer.setVolume(0);
         youtubePlayer.stopVideo();
     }
 }
@@ -1258,6 +1291,8 @@ function reportStreamError(error) {
 
 function stopStream() {
     streamPlayAttempt += 1;
+    streamPlayer.muted = true;
+    streamPlayer.volume = 0;
     streamPlayer.pause();
     streamPlayer.removeAttribute('src');
     streamPlayer.load();
@@ -1275,7 +1310,7 @@ function pauseStream() {
 }
 
 async function resumeStream(reconnect = false) {
-    if (!loadedStreamUrl) {
+    if (!hasProximityLease() || !loadedStreamUrl || activeMediaSource !== 'stream') {
         return false;
     }
 
@@ -1284,6 +1319,7 @@ async function resumeStream(reconnect = false) {
         streamPlayer.load();
     }
 
+    applySmoothedMediaVolume(true);
     const attemptedUrl = loadedStreamUrl;
     const attempt = ++streamPlayAttempt;
     setStreamStatus('connecting');
@@ -1348,11 +1384,15 @@ function initializeStreamPlayer() {
         if (activeMediaSource === 'stream') setStreamStatus('buffering');
     });
     streamPlayer.addEventListener('playing', () => {
-        if (activeMediaSource === 'stream') {
+        if (activeMediaSource === 'stream' && hasProximityLease()) {
+            applySmoothedMediaVolume(true);
             streamPlaybackBlocked = false;
             streamErrorNotified = false;
             setStreamStatus('live');
             debugStream('Stream playback started');
+        } else {
+            streamPlayer.muted = true;
+            streamPlayer.pause();
         }
     });
     streamPlayer.addEventListener('error', () => {
@@ -1371,27 +1411,32 @@ function setMediaVolume(volume) {
 }
 
 function applySmoothedMediaVolume(force = false) {
-    const desiredVolume = (streamerMode || entertainmentActive) ? 0 : targetEffectiveVolume;
+    const allowed = hasProximityLease() && activeRadioState.playing
+        && !streamerMode && !entertainmentActive;
+    const desiredVolume = allowed ? Math.min(targetEffectiveVolume, proximityVolume) : 0;
     const difference = desiredVolume - currentEffectiveVolume;
 
-    if (force || Math.abs(difference) < 0.1) {
+    // Normal changes fade smoothly; zero or missing authorization mutes now.
+    if (force || desiredVolume === 0 || Math.abs(difference) < 0.1) {
         currentEffectiveVolume = desiredVolume;
     } else {
         currentEffectiveVolume += difference * 0.25;
     }
 
     const roundedVolume = Math.round(clamp(currentEffectiveVolume, 0, 100));
-    if (roundedVolume === lastAppliedMediaVolume) {
-        return;
+    if (youtubePlayerReady && youtubePlayer) {
+        const youtubeVolume = activeMediaSource === 'youtube' ? roundedVolume : 0;
+        // Never trust a cached volume for a player that may have been reloaded.
+        if (force || youtubeVolume !== lastAppliedMediaVolume || youtubePlayer.isMuted() !== (youtubeVolume === 0)) {
+            youtubePlayer.setVolume(youtubeVolume);
+            if (youtubeVolume > 0) youtubePlayer.unMute();
+            else youtubePlayer.mute();
+        }
     }
-
-    if (activeMediaSource === 'youtube' && youtubePlayerReady && youtubePlayer) {
-        youtubePlayer.setVolume(roundedVolume);
-        lastAppliedMediaVolume = roundedVolume;
-    } else if (activeMediaSource === 'stream') {
-        streamPlayer.volume = roundedVolume / 100;
-        lastAppliedMediaVolume = roundedVolume;
-    }
+    const streamVolume = activeMediaSource === 'stream' ? roundedVolume : 0;
+    streamPlayer.volume = streamVolume / 100;
+    streamPlayer.muted = streamVolume === 0;
+    lastAppliedMediaVolume = activeMediaSource === 'youtube' ? roundedVolume : 0;
 }
 
 function startVolumeSmoothing() {
@@ -1406,7 +1451,8 @@ function startVolumeSmoothing() {
 
 function verifyYouTubeAudio(videoId, requestedPosition) {
     setTimeout(() => {
-        if (!youtubePlayerReady
+        if (!hasProximityLease() || streamerMode || entertainmentActive || proximityVolume <= 0
+            || !youtubePlayerReady
             || !youtubePlayer
             || !activeRadioState
             || activeRadioState.videoId !== videoId
@@ -1429,7 +1475,7 @@ function prepareYouTubePlayback(videoId, volume) {
     }
 
     if (activeRadioState && activeRadioState.source === 'youtube') {
-        youtubePlayer.unMute();
+        applySmoothedMediaVolume(true);
         debugYouTubeSnapshot('Existing player already activated');
         return true;
     }
@@ -1445,6 +1491,7 @@ function prepareYouTubePlayback(videoId, volume) {
     currentTitle = '';
     debugYouTube(`Loading video: ${videoId}`);
     youtubePlayer.mute();
+    youtubePlayer.setVolume(0);
     youtubePlayer.loadVideoById({ videoId, startSeconds: 0 });
     debugYouTubeSnapshot('Prepared from PLAY interaction', 0);
     return true;
@@ -1465,6 +1512,7 @@ function cancelPreparedPlayback(expectedVideoId = null) {
     if (loadedVideoId === cancelledVideoId
         && (!activeRadioState || activeRadioState.videoId !== cancelledVideoId)) {
         loadedVideoId = null;
+        youtubePlayer.mute();
         youtubePlayer.stopVideo();
     }
     debugYouTube('Cancelled unapproved prepared playback');
@@ -1488,8 +1536,12 @@ function applyRadioState(rawState, force = false) {
         return;
     }
 
+    const incomingId = Number(rawState.vehicleNetworkId) || 0;
+    if (!incomingId || !Number.isFinite(rawState.localVolume)) return;
+    // Deferred iframe-ready callbacks must not renew an expired lease.
+    if (force && (!hasProximityLease() || proximityVehicleId !== incomingId)) return;
     const incomingRevision = Number(rawState.revision) || 0;
-    if (activeRadioState && incomingRevision < activeRadioState.revision) {
+    if (activeRadioState && incomingId === activeRadioState.vehicleNetworkId && incomingRevision < activeRadioState.revision) {
         return;
     }
 
@@ -1527,7 +1579,8 @@ function applyRadioState(rawState, force = false) {
     const requestedLocalVolume = Number(rawState.localVolume);
     const effectiveVolume = Number.isFinite(requestedLocalVolume)
         ? clamp(requestedLocalVolume, 0, 100)
-        : volume;
+        : 0;
+    if (!force) renewProximityLease(incomingId, effectiveVolume);
     const previousState = activeRadioState;
     const playingChanged = !previousState || previousState.playing !== (rawState.playing === true);
 
@@ -1637,7 +1690,7 @@ function applyRadioState(rawState, force = false) {
 
         const playerState = youtubePlayer.getPlayerState();
         if (activeRadioState.playing) {
-            youtubePlayer.unMute();
+            applySmoothedMediaVolume(true);
             if (force || playingChanged || playerState !== window.YT.PlayerState.PLAYING) {
                 resumeYouTube(effectiveVolume);
             }
@@ -1656,10 +1709,13 @@ function applyRadioState(rawState, force = false) {
 
 function clearLocalPlayback() {
     endedYouTubeGuard = null;
-    cancelPreparedPlayback();
-    switchMediaSource('none');
+    renewProximityLease(0, 0);
     activeRadioState = null;
     pendingRadioState = null;
+    // Stop BOTH players irrespective of the bookkeeping state.
+    stopYouTube();
+    stopStream();
+    activeMediaSource = 'none';
     currentTitle = '';
     currentAuthor = '';
     lastMetadataVideoId = null;
@@ -1674,6 +1730,12 @@ function clearLocalPlayback() {
 }
 
 function applyLocalVolume(payload) {
+    if (Number(payload.vehicleNetworkId) === 0) {
+        renewProximityLease(0, 0);
+        if (activeRadioState || activeMediaSource !== 'none') clearLocalPlayback();
+        else applySmoothedMediaVolume(false);
+        return;
+    }
     if (!activeRadioState
         || Number(payload.vehicleNetworkId) !== Number(activeRadioState.vehicleNetworkId)
         || !Number.isFinite(Number(payload.volume))) {
@@ -1681,12 +1743,14 @@ function applyLocalVolume(payload) {
     }
 
     localEffectiveVolume = clamp(Number(payload.volume), 0, 100);
+    renewProximityLease(payload.vehicleNetworkId, localEffectiveVolume);
     activeRadioState.localVolume = localEffectiveVolume;
     if (pendingRadioState
         && Number(pendingRadioState.vehicleNetworkId) === Number(payload.vehicleNetworkId)) {
         pendingRadioState.localVolume = localEffectiveVolume;
     }
     setMediaVolume(localEffectiveVolume);
+    if (localEffectiveVolume === 0) applySmoothedMediaVolume(true);
 }
 
 function updateVideoMetadata() {
@@ -1820,7 +1884,7 @@ function renderNowPlaying() {
 }
 
 function checkPlaybackDrift() {
-    if (!activeRadioState
+    if (!hasProximityLease() || !activeRadioState
         || endedYouTubeGuard
         || activeRadioState.source !== 'youtube'
         || !activeRadioState.playing

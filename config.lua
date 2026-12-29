@@ -55,7 +55,7 @@ Config.Audio = {
     AttenuationExponent = 1.5,
     SourceSwitchThreshold = 3.0,
     HearOutsideWhileInSilentVehicle = false,
-    EntityResolveGrace = 2000
+    BlockAcrossInteriors = true -- Reject exterior/interior and different interior IDs.
 }
 
 Config.Sync = {
